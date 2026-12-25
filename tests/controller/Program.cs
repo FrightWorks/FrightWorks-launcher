@@ -6,6 +6,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using FrightWorks;
@@ -94,6 +95,8 @@ static class LauncherControllerTests
         {
             Pure(config);
             Run(new DataPaths(fixture, game), config);
+            BrowserMouse(new DataPaths(fixture, game));
+            NativePicker(new DataPaths(fixture, game));
             Hdr(new DataPaths(fixture, game), config);
             Check(errors.Count == 0, "Unexpected routed error: " + string.Join("; ", errors.Select(e => e.ToString())));
             Console.WriteLine($"PASS {checks} controller assertions (headless, services disabled; no SDL/game/native UI).");
@@ -101,6 +104,199 @@ static class LauncherControllerTests
         }
         catch (Exception e) { Console.Error.WriteLine(e); return 1; }
         finally { Fault.Override = null; Directory.Delete(fixture, true); }
+    }
+
+    static void BrowserMouse(DataPaths paths)
+    {
+        var w = new MainWindow(null, paths, false);
+        w.Show(); Pump();
+        string folder = Path.Combine(paths.Root, "mouse-browser");
+        for (int i = 0; i < 35; i++) Directory.CreateDirectory(Path.Combine(folder, $"Folder-{i:00}"));
+        string image = Path.Combine(folder, "Folder-01", "disc.iso");
+        File.WriteAllText(image, "synthetic non-game bytes");
+        var picked = ControllerDialogs.Browse(w, "Mouse disc browser", folder, folder: false);
+        var dialog = w.navigation.Modal!; Pump();
+        var screen = Screen(dialog);
+        Point Blank(MenuRow row) => row.TranslatePoint(new Point(row.Bounds.Width * 0.55, row.Bounds.Height / 2), dialog)!.Value;
+        void MouseClick(MenuRow row)
+        {
+            var at = Blank(row);
+            dialog.MouseMove(at); Pump();
+            dialog.MouseDown(at, MouseButton.Left);
+            if (dialog.IsVisible) dialog.MouseUp(at, MouseButton.Left);
+            Pump();
+        }
+        try
+        {
+            var other = screen.Rows.Single(r => r.Label == "Folder-01");
+            var at = Blank(other);
+            dialog.MouseMove(at); Pump();
+            Check(screen.Selected == other, "Hovering blank row space did not select the folder.");
+            MouseClick(other);
+            Check(Entries(dialog).Single().Label == "disc.iso", "Clicking blank folder-row space did not open the folder.");
+            MouseClick(screen.Rows.Single(r => r.Label == "Up a folder"));
+            Check(Entries(dialog).Count == 35, "Clicking the Up row did not return to the parent folder.");
+
+            var first = Entries(dialog).First();
+            at = Blank(first);
+            dialog.MouseMove(at); Pump();
+            dialog.MouseWheel(at, new Vector(0, -3)); Pump();
+            Check(screen.Scroller.Offset.Y > 0, "Mouse wheel over blank row space did not scroll the file list.");
+            double offset = screen.Scroller.Offset.Y;
+            var visible = Entries(dialog).Last(r => InView(screen, r));
+            dialog.MouseMove(Blank(visible)); Pump();
+            Check(screen.Selected == visible && Math.Abs(screen.Scroller.Offset.Y - offset) < 1,
+                  "Hovering a visible folder failed to select it or jumped the scroll position.");
+            dialog.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+            dialog.KeyReleaseQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None); Pump();
+            Check(screen.Selected != visible && InView(screen, screen.Selected!), "Keyboard navigation after mouse scrolling lost selection or visibility.");
+
+            screen.Scroller.Offset = default; Pump();
+            MouseClick(screen.Rows.Single(r => r.Label == "Folder-01"));
+            MouseClick(Entries(dialog).Single());
+            Finish(picked);
+            Check(picked.Result == image, "Clicking blank image-row space did not return the disc path.");
+        }
+        finally { if (dialog.IsVisible) dialog.Close(); w.Close(); Pump(); }
+    }
+
+    static void NativePicker(DataPaths paths)
+    {
+        var storage = new PickerStorage();
+        var w = new MainWindow(null, paths, false);
+        w.Show(); Pump();
+        storage.Attach(w);
+        string folder = Path.Combine(paths.Root, "network-picker");
+        Directory.CreateDirectory(folder);
+        string image = Path.Combine(folder, "disc with spaces.ISO");
+        File.WriteAllText(image, "synthetic non-game bytes");
+        try
+        {
+            var file = ControllerDialogs.PickPath(w, "Disc on a share", folder, viaController: true);
+            var browser = w.navigation.Modal!; Pump();
+            storage.Attach(browser);
+            Choose(w, browser, "Browse with system file picker");
+            Check(storage.Owner == browser && storage.Options?.Title == "Disc on a share" && storage.Options.AllowMultiple == false,
+                  "The system picker did not open over the themed browser with the original title and single selection.");
+            Check(Path.TrimEndingDirectorySeparator(storage.Start?.LocalPath ?? "") == folder,
+                  "The system picker lost the current folder: " + storage.Start);
+            Check(storage.Options!.FileTypeFilter![0].Patterns!.Contains("*.ISO") &&
+                  storage.Options.FileTypeFilter[1].Patterns!.SequenceEqual(FilePickerFileTypes.All.Patterns!),
+                  "The system picker lost the disc or all-files filters.");
+            storage.Complete(null); Pump();
+            Check(!file.IsCompleted && w.navigation.Modal == browser && Screen(browser).Selected?.Label == "Browse with system file picker",
+                  "Cancelling the system picker closed the browser or lost its selection.");
+            Press(w, LauncherButtons.Confirm);
+            storage.Complete(image); Finish(file);
+            Check(file.Result == image && w.navigation.Modal == null, "A system-picked image was not returned through the themed browser.");
+
+            string before = File.ReadAllText(paths.ConfigPath);
+            string? problem = null;
+            Dialogs.MessageOverride = (_, message) => { problem = message; return Task.CompletedTask; };
+            try
+            {
+                var setup = (Task)typeof(MainWindow).GetMethod("ChooseDisc", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(w, null)!;
+                browser = w.navigation.Modal!; Pump();
+                Check(browser != null && browser.Content is MenuScreen && !setup.IsCompleted,
+                      "Disc selection without controller activation bypassed the themed browser.");
+                storage.Attach(browser!);
+                Choose(w, browser!, "Browse with system file picker");
+                storage.Complete(image); Finish(setup);
+                Check(!string.IsNullOrEmpty(problem) && File.ReadAllText(paths.ConfigPath) == before,
+                      "An invalid system-picked disc bypassed validation or changed the game's configuration.");
+            }
+            finally { Dialogs.MessageOverride = null; }
+
+            string boot = Path.Combine(paths.PlayableDisc, "sys", "boot.bin");
+            byte[]? savedBoot = File.Exists(boot) ? File.ReadAllBytes(boot) : null;
+            Directory.CreateDirectory(Path.GetDirectoryName(boot)!);
+            File.WriteAllBytes(boot, System.Text.Encoding.ASCII.GetBytes(GameProfile.Current.Disc.Id));
+            try
+            {
+                var setup = (Task)typeof(MainWindow).GetMethod("ChoosePs2Disc", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(w, null)!;
+                browser = w.navigation.Modal!; Pump();
+                Check(browser != null && browser.Content is MenuScreen && !setup.IsCompleted,
+                      "PS2/Xbox disc selection without controller activation bypassed the themed browser.");
+                Press(w, LauncherButtons.Back); Finish(setup);
+                Check(File.ReadAllText(paths.ConfigPath) == before, "Cancelling PS2/Xbox browsing changed the game's configuration.");
+            }
+            finally
+            {
+                if (savedBoot == null) File.Delete(boot);
+                else File.WriteAllBytes(boot, savedBoot);
+            }
+
+            // These are picker results, not connections to a real server or mapped drive.
+            foreach (string path in OperatingSystem.IsWindows()
+                         ? new[] { @"\\server\share\disc with spaces #1.iso", @"Z:\disc with spaces #1.ciso" }
+                         : new[] { "/mnt/share/disc with spaces #1.iso" })
+            {
+                file = ControllerDialogs.PickPath(w, "Network image", viaController: false);
+                storage.Complete(path); Finish(file);
+                Check(file.Result == path, "The native picker changed a network filesystem path.");
+            }
+            file = ControllerDialogs.PickPath(w, "Mod archive", viaController: true, start: folder,
+                                               extensions: new[] { ".zip" }, typeName: "Mod zip");
+            browser = w.navigation.Modal!; Pump();
+            storage.Attach(browser);
+            Choose(w, browser, "Browse with system file picker");
+            Check(storage.Options!.FileTypeFilter![0].Name == "Mod zip" &&
+                  storage.Options.FileTypeFilter[0].Patterns!.SequenceEqual(new[] { "*.zip", "*.ZIP" }),
+                  "The system picker escape lost the caller's custom file filter.");
+            storage.Complete(null); Pump();
+            Press(w, LauncherButtons.Back); Finish(file);
+            Check(file.Result == null, "Cancelling both browsers returned a file.");
+
+            file = ControllerDialogs.PickPath(w, "Remote URL", viaController: false);
+            storage.Complete("smb://server/share/disc.iso");
+            try { Finish(file); Check(false, "A remote URL without a filesystem path was accepted."); }
+            catch (IOException e) { Check(e.Message.Contains("filesystem path"), "A remote URL did not explain the missing filesystem path."); }
+        }
+        finally { w.Close(); Pump(); }
+    }
+
+    // Only the native dialog is replaced: the real picker routing, filters and filesystem-path conversion still run.
+    sealed class PickerStorage
+    {
+        public TopLevel? Owner;
+        public FilePickerOpenOptions? Options;
+        public Uri? Start;
+        TaskCompletionSource<IReadOnlyList<IStorageFile>> pending = new();
+        public void Attach(TopLevel topLevel)
+        {
+            var provider = DispatchProxy.Create<IStorageProvider, StorageCall>();
+            ((StorageCall)provider).Call = (method, args) =>
+            {
+                if (method.Name == nameof(IStorageProvider.TryGetFolderFromPathAsync))
+                {
+                    Start = (Uri)args![0]!;
+                    return Task.FromResult<IStorageFolder?>(null);
+                }
+                if (method.Name == nameof(IStorageProvider.OpenFilePickerAsync))
+                {
+                    Owner = topLevel;
+                    Options = (FilePickerOpenOptions)args![0]!;
+                    pending = new();
+                    return pending.Task;
+                }
+                throw new NotSupportedException(method.Name);
+            };
+            typeof(TopLevel).GetField("_storageProvider", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(topLevel, provider);
+        }
+        public void Complete(string? path)
+        {
+            if (path == null) { pending.SetResult(Array.Empty<IStorageFile>()); return; }
+            var file = DispatchProxy.Create<IStorageFile, StorageCall>();
+            ((StorageCall)file).Call = (method, _) => method.Name == "get_Path" ? new Uri(path) : throw new NotSupportedException(method.Name);
+            pending.SetResult(new[] { file });
+        }
+    }
+
+    // Avalonia's storage interfaces have runtime-only members, so use a proxy rather than implement them in C#.
+    public class StorageCall : DispatchProxy
+    {
+        public Func<MethodInfo, object?[]?, object?> Call = (_, _) => throw new NotSupportedException();
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => Call(targetMethod!, args);
     }
 
     // The HDR window (#116) with the pad (#115): the Display page's button opens it as a registered modal, the left stick
